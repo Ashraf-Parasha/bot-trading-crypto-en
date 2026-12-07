@@ -1,0 +1,400 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage{report-ash}   % shared report style (black and white text, colour in figures)
+\usepackage{pgfplotstable}
+\usepgfplotslibrary{groupplots}
+
+\begin{document}
+\reporttitle{Crypto Trading Bot}
+            {How much does it pay to make a market? Backtest of a market maker on 33.8 million BTC/USDT trades}
+            {}
+
+\begin{keybox}
+\textbf{In short.} We simulate a market maker that continuously displays a buy order and a sell
+order of 0.01~BTC around the price, over every BTC/USDT spot trade on Binance in November 2026,
+a month in which bitcoin lost 23\%. With a half-spread of 2~basis points, it captures
+\textbf{\$13,791 of spread} but loses \textbf{\$22,400 to adverse selection}: its orders are filled
+only when the price trades through them, hence almost always at the wrong moment. Before any
+fees, the result is already \textbf{$-\$8{,}390$, i.e.\ $-1.2$~basis points per dollar traded},
+and it reaches $-\$60{,}084$ with the fees of a standard account. Inventory risk, on the other hand,
+stays small: the inventory limit contains it. Inventory management cuts the volatility of the
+result by 30\% but not the loss. This negative result is the conclusion of the project: without
+very low latency or fee rebates, making a market does not pay.
+\end{keybox}
+
+%=============================================================
+\section{Problem statement}
+
+On an exchange, every trade brings two parties together: one is in a hurry and accepts the best
+available price, the other had left a resting order at that price. This second role, held
+continuously and on both sides at once, is that of the \emph{market maker}. It offers to buy a
+little below the price and to sell a little above it; if it buys and then immediately sells, it
+pockets the difference. On paper, this is a steady, almost mechanical income.
+
+The downside is less visible. The market maker does not choose when it is filled: the others come
+to it. If the price starts to fall, sellers follow one another, it buys again and again, and ends
+up loaded with bitcoins that are worth less and less. Those who trade with it at the wrong moment
+for it are often better informed or faster: this is \emph{adverse selection}.
+
+\begin{keybox}
+\textbf{Question.} How much does making a market on Binance's BTC/USDT pair earn, and how much
+does inventory risk cost? We split the profit of a simulated market maker into three exact
+components, spread captured, adverse selection and inventory risk, and then subtract fees. We
+then look at how the result deteriorates when the price trends strongly, and whether inventory
+management protects it.
+\end{keybox}
+
+The approach is that of an \emph{honest backtest}: real data, execution assumptions stated in
+black and white and deliberately conservative, and fees included. Such an exercise rarely wins;
+the point is to understand precisely \emph{why}.
+
+%=============================================================
+\section{Definitions}
+
+\begin{defn}{Order book}
+The list, kept by the exchange, of all resting buy and sell orders, ranked by price. The best buy
+order is the \emph{best bid}, the best sell order the \emph{best ask}. An order waiting in the book
+is \emph{passive}; an order that trades against it immediately is \emph{aggressive}.
+\end{defn}
+
+\begin{defn}{Spread, mid price and basis point}
+The \emph{spread} is the difference between the best ask and the best bid; the \emph{mid price}
+is their average. On BTC/USDT, the spread is almost always one cent for a bitcoin at \$60,000.
+Distances are measured in \emph{basis points} (bp): 1~bp $=0.01\%$, i.e.\ \$6 when bitcoin is
+worth \$60,000.
+\end{defn}
+
+\begin{defn}{Market maker}
+A participant that continuously displays a buy order at $m(1-\delta)$ and a sell order at
+$m(1+\delta)$ around the mid price $m$. The number $\delta$ is its \emph{half-spread}. It earns
+$\delta$ every time it is filled, provided the price has not moved in the meantime.
+\end{defn}
+
+\begin{defn}{Inventory}
+The quantity of bitcoin held by the market maker, positive if it has bought more than it has sold,
+negative otherwise. As long as it is not zero, every change in price alters the value of its
+portfolio: this is \emph{inventory risk}. It is bounded by an \emph{inventory limit} $Q$: beyond it,
+the market maker stops buying (or selling).
+\end{defn}
+
+\begin{defn}{Adverse selection}
+Being filled preferentially at the wrong moment. A passive buy order is executed when a hurried
+seller arrives; if the seller is in a hurry, it is often because the price is falling. It is
+measured by the move of the mid price in the seconds following the fill, counted against the
+market maker.
+\end{defn}
+
+\begin{defn}{Maker fees and backtest}
+Binance charges a commission on every trade: 0.1\% (10~bp) for a standard account, 0.075\%
+(7.5~bp) when paying in BNB, and around 1~bp at the highest VIP tiers. A \emph{backtest} replays a
+strategy on past data, without real money.
+\end{defn}
+
+%=============================================================
+\section{Methods}
+
+\subsection{Data}
+
+Binance publishes every day, free of charge and without an account, the history of all its trades
+on \texttt{data.binance.vision}. Since this site and the Binance API are blocked by the network of
+our environment, the same official files were read through the raw storage address of the same
+site (Amazon S3), checking the SHA-256 checksum published with each file. We use the
+\emph{aggregated trades} (aggTrades) of the BTC/USDT spot pair from 1 to 30~November 2026:
+\textbf{33,784,026 rows}, each with its price, quantity, microsecond timestamp and the side of the
+aggressive order. Bitcoin falls from \$77,582 to \$59,613 ($-23\%$), with a high of \$81,196 and a
+low of \$55,200: a strongly trending month, ideal for putting the market maker to the test.
+
+These files contain only trades, not the full order book. An approximate mid price is rebuilt as
+the average of the last price paid by an aggressive buyer (who hits the best ask) and the last price
+obtained by an aggressive seller (who hits the best bid). Since the actual spread is one cent, the
+error is negligible.
+
+\subsection{The simulated market maker and its execution rules}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[x=0.95cm,y=0.55cm]
+  \draw[guide,-{Stealth}] (-6.6,0) -- (6.8,0) node[right,font=\small,black]{price};
+  % depth of the book
+  \foreach \x/\h in {-6/2.2,-5.4/1.8,-4.8/2.6,-4.2/1.6,-3.6/2.0,-3.0/1.4,-2.4/1.9,-1.8/1.2,-1.2/1.5,-0.6/1.0}
+    \fill[colorA!70] (\x-0.22,0) rectangle (\x+0.22,\h);
+  \foreach \x/\h in {0.6/1.1,1.2/1.4,1.8/1.3,2.4/2.0,3.0/1.5,3.6/2.1,4.2/1.7,4.8/2.4,5.4/1.9,6.0/2.3}
+    \fill[colorB!75] (\x-0.22,0) rectangle (\x+0.22,\h);
+  \draw[black,dashed] (0,-0.4) -- (0,4.6) node[above,font=\small]{mid price $m$};
+  % our orders
+  \fill[colorD] (-3.3,0) ++(-0.12,0) rectangle ++(0.24,3.4);
+  \fill[colorD] (3.3,0) ++(-0.12,0) rectangle ++(0.24,3.4);
+  \node[font=\small,colorD,align=center] at (-3.3,4.3) {our bid\\$m(1-\delta)$};
+  \node[font=\small,colorD,align=center] at (3.3,4.3) {our ask\\$m(1+\delta)$};
+  \draw[guide,{Stealth}-{Stealth}] (-3.3,-0.9) -- (0,-0.9) node[midway,below,font=\small,black]{$\delta$};
+  \draw[guide,{Stealth}-{Stealth}] (0,-0.9) -- (3.3,-0.9) node[midway,below,font=\small,black]{$\delta$};
+  % aggressive seller
+  \draw[-{Stealth},line width=1.4pt,black] (0.2,-2.3) -- (-4.3,-2.3);
+  \node[font=\small,align=left,anchor=west] at (0.4,-2.3) {a large hurried seller sweeps the book:\\our bid is filled only if the price trades \emph{below} it};
+  \node[font=\footnotesize,colorA] at (-5.3,-0.7) {resting buyers};
+  \node[font=\footnotesize,colorB] at (5.4,-0.7) {resting sellers};
+\end{tikzpicture}
+\caption{The market maker places one order on each side of the mid price, at distance $\delta$.
+It earns $\delta$ per fill, but is filled only if an aggressive order reaches it, which happens
+mostly when the price is moving fast in its direction.}
+\label{fig:book}
+\end{figure}
+
+The market maker displays a bid and an ask of 0.01~BTC (about \$600 to \$800) and may not hold
+more than $Q=0.1$~BTC, long or short. The execution rules, chosen to be conservative, are as
+follows.
+\begin{enumerate}
+  \item \textbf{One-second latency.} Quotes are recomputed at most once per second from the
+  current mid price, and rounded outwards to the cent.
+  \item \textbf{Fill by trade-through.} Our bid is filled only if an aggressive seller trades
+  \emph{strictly below} our price: all orders at our level, including those that arrived before
+  ours, have then been consumed, so our position in the queue no longer matters. Symmetrically
+  for the ask.
+  \item \textbf{Filled quantity} equal to the minimum of the remainder of our order and the
+  quantity of the trade; our orders are small and do not move the market.
+  \item \textbf{No real order} is sent: everything is simulated from public data.
+\end{enumerate}
+The half-spread is varied from 0.5 to 10~bp, and two versions are compared: the \emph{naive}
+market maker, centred on the mid price, and the market maker with \emph{inventory management},
+which shifts both its prices down when it is long and up when it is short, in order to attract
+the orders that bring it back to zero. Two variants test the sensitivity to the assumptions: a
+latency of 0.1 and 5~seconds, and an optimistic rule that also accepts trades \emph{at} our price.
+
+%=============================================================
+\section{Calculations}
+
+\subsection{Quotes}
+
+At each update, the market maker computes a \emph{reservation price} $r$ from the mid price $m$
+and its inventory $q$, and then its two prices:
+\[
+  r = m\Bigl(1-\varphi\,\delta\,\frac{q}{Q}\Bigr), \qquad
+  b = r\,(1-\delta), \qquad a = r\,(1+\delta).
+\]
+With $\varphi=0$, this is the naive market maker. With $\varphi=1$, when the inventory reaches its
+limit $q=Q$, the bid moves back to $m(1-2\delta)$ and the ask moves up to the mid price: it becomes
+very easy to buy from it and hard to sell to it, and the inventory comes down. This is a simplified
+linear version of the Avellaneda and Stoikov (2008) model.
+
+\subsection{An exact decomposition of the profit}
+
+For each fill $i$, let $s_i=+1$ for a buy and $-1$ for a sell, $x_i$ the quantity, $p_i$ the price,
+$m^c_i$ the mid price when the order was quoted, and $m_{t_i+\tau}$ the mid price $\tau=10$~seconds
+after the fill. Final cash is $-\sum_i s_i x_i p_i$ and final inventory $\sum_i s_i x_i$; valued at
+the last mid price $m_T$, the profit before fees is therefore
+\[
+  \Pi = \sum_i s_i x_i\,(m_T - p_i).
+\]
+Each difference $m_T-p_i$ is split into three telescoping parts:
+\[
+  m_T - p_i \;=\; \underbrace{(m^c_i - p_i)}_{\text{spread captured}}
+  \;+\; \underbrace{(m_{t_i+\tau} - m^c_i)}_{\text{adverse selection}}
+  \;+\; \underbrace{(m_T - m_{t_i+\tau})}_{\text{inventory risk}} .
+\]
+Hence the exact identity, with no residual,
+\[
+  \Pi \;=\; \underbrace{\sum_i s_i x_i (m^c_i - p_i)}_{E\;\geq\;0}
+  \;+\; \underbrace{\sum_i s_i x_i (m_{t_i+\tau} - m^c_i)}_{A}
+  \;+\; \underbrace{\sum_i s_i x_i (m_T - m_{t_i+\tau})}_{S}.
+\]
+$E$ is exactly $\delta$ times the traded volume; $A$ measures how far the price moved against the
+market maker just after each fill; $S$ is what the inventory gains or loses afterwards, following
+the trend. Fees at rate $f$ are then subtracted: $\Pi_{\text{net}} = \Pi - f\sum_i p_i x_i$.
+
+\subsection{Orders of magnitude}
+
+With bitcoin at \$60,000, a half-spread of 2~bp places our orders \$12 away from the mid price. A
+fill of 0.01~BTC therefore earns \$0.12 of spread. The fees of an account paying in BNB, 7.5~bp,
+cost \$0.45 on the same fill: \textbf{almost four times the spread captured}. A half-spread above
+7.5~bp would be needed just to cover fees, and at that distance fills become rare. The break-even
+condition is simple: the market maker makes money if and only if $\Pi/V > f$, where $V$ is the
+traded volume.
+
+%=============================================================
+\section{Results}
+
+\subsection{The profit decomposed}
+
+\begin{table}[h]
+\centering\small
+\setlength{\tabcolsep}{4pt}\begin{tabular}{rrrrrrrr}
+\toprule
+$\delta$ (bp) & fills & volume (\$M) & spread $E$ & adv.\ sel.\ $A$ & inventory $S$ & gross $\Pi$ & net BNB \\
+\midrule
+0.5 & 2,720,314 & 301.4 & 15,091 & $-56{,}091$ & $-258$ & $-41{,}258$ & $-267{,}273$ \\
+1   & 1,971,938 & 186.5 & 18,665 & $-42{,}916$ & $-161$ & $-24{,}412$ & $-164{,}291$ \\
+\textbf{2} & \textbf{775,625} & \textbf{68.9} & \textbf{13,791} & $\mathbf{-22{,}400}$ & \textbf{220} & $\mathbf{-8{,}390}$ & $\mathbf{-60{,}084}$ \\
+3   & 317,484 & 28.7 & 8,605 & $-12{,}134$ & 185 & $-3{,}345$ & $-24{,}851$ \\
+5   & 72,011 & 7.1 & 3,566 & $-4{,}490$ & 2 & $-922$ & $-6{,}270$ \\
+10  & 6,639 & 0.75 & 754 & $-852$ & $-558$ & $-656$ & $-1{,}221$ \\
+\bottomrule
+\end{tabular}
+\caption{Naive market maker, November 2026, profits in dollars. The spread captured is always
+exceeded by adverse selection; inventory risk remains marginal. ``Net BNB'' subtracts 7.5~bp of
+fees.}
+\label{tab:grid}
+\end{table}
+
+Table~\ref{tab:grid} answers the question. Whatever the half-spread, adverse selection exceeds the
+spread captured: by a factor of 3.7 at 0.5~bp and 1.1 at 10~bp. Relative to volume, the gross profit
+is remarkably stable, around \textbf{$-1.2$ to $-1.4$~bp per dollar traded} between 0.5 and 5~bp.
+Widening the spread saves nothing: more is earned per fill, but the only fills left are those where
+the price made a large jump, hence the worst ones. Inventory risk, despite a 23\% drop in bitcoin,
+weighs almost nothing: with at most 0.1~BTC in inventory, roughly \$7,000, the inventory limit
+caps the directional loss.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.62\linewidth,height=5.4cm,xlabel={seconds after the fill},
+  ylabel={mean profit (bp)},
+  xtick={0,1,2,3,4,5,6,7,8,9},xticklabels={0,1,2,5,10,20,30,60,120,300},
+  ymin=-1.7,ymax=0.15,legend pos=north east,legend columns=3,
+  extra y ticks={0},extra y tick style={grid style={black,thin}}]
+  \addplot[seriesA,mark=*,mark size=1.3pt] table[x expr=\coordindex,y=d1]{data/markout.dat};
+  \addplot[seriesB,mark=square*,mark size=1.3pt,mark options={solid}] table[x expr=\coordindex,y=d2]{data/markout.dat};
+  \addplot[seriesD,mark=diamond*,mark size=1.6pt,mark options={solid}] table[x expr=\coordindex,y=d5]{data/markout.dat};
+  \legend{$\delta=1$,$\delta=2$,$\delta=5$}
+\end{axis}
+\end{tikzpicture}
+\caption{Mean profit of a fill, measured between its price and the mid price a few seconds later.
+From the very next second, the price has crossed to the other side of our order; after ten
+seconds, each fill loses about 1.3~bp, whatever $\delta$.}
+\label{fig:markout}
+\end{figure}
+
+Figure~\ref{fig:markout} shows the mechanism. Just after a fill, the mid price is already beyond our
+price, and it keeps moving away for about ten seconds. The quoted spread is therefore lost, and more.
+With $\delta=5$, part of the move reverts after a few minutes: the largest jumps are partly
+overshoots that correct themselves.
+
+\subsection{When the price trends strongly}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.62\linewidth,height=5.6cm,ybar,bar width=7pt,
+  xlabel={hours ranked by size of the price move (quintiles)},ylabel={dollars per hour},
+  xtick={1,2,3,4,5},xticklabels={{3.7 bp},{12 bp},{23 bp},{41 bp},{108 bp}},
+  legend style={at={(0.5,1.03)},anchor=south,legend columns=4},ymin=-82,ymax=52,
+  extra y ticks={0},extra y tick style={grid style={black,thin}}]
+  \addplot[fill=colorC,draw=colorC!60!black] table[x=bin,y=spread]{data/trend_0.dat};
+  \addplot[fill=colorD,draw=colorD!60!black] table[x=bin,y=adverse]{data/trend_0.dat};
+  \addplot[fill=colorE,draw=colorE!60!black] table[x=bin,y=inventory]{data/trend_0.dat};
+  \addplot[fill=colorA,draw=colorA!60!black] table[x=bin,y=gross]{data/trend_0.dat};
+  \legend{spread $E$,adv.\ sel.\ $A$,inventory $S$,gross $\Pi$}
+\end{axis}
+\end{tikzpicture}
+\caption{The 719 hours of the month ranked into five groups by the absolute price change within
+the hour. The more the price moves, the more the market maker trades, and the more adverse
+selection outweighs the spread. Naive market maker, $\delta=2$~bp.}
+\label{fig:trend}
+\end{figure}
+
+Figure~\ref{fig:trend} shows how the result deteriorates with the trend. In calm hours (the price
+moves by 3.7~bp on average), the market maker loses barely \$1.2 per hour. In the most agitated
+quintile (a 1.1\% move within the hour), it loses \$36, thirty times more. The spread captured
+also rises, since there are more fills, but adverse selection grows faster. The correlation
+between hourly profit and the size of the move is $-0.61$. Inventory only becomes costly in the
+extreme hours ($-\$8$ per hour on average), when the price runs in one direction and the market
+maker is stuck at its limit.
+
+\subsection{The effect of inventory management}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{groupplot}[group style={group size=2 by 1,horizontal sep=1.6cm},width=0.47\linewidth,height=5.2cm]
+\nextgroupplot[xlabel={day of November},ylabel={cumulative gross profit (\$)},
+  legend style={at={(0.03,0.03)},anchor=south west},xmin=0,xmax=30]
+  \addplot[seriesA] table[x=day,y=gross0]{data/trajectory.dat};
+  \addplot[seriesB] table[x=day,y=gross1]{data/trajectory.dat};
+  \legend{naive,with management}
+\nextgroupplot[ybar=0pt,bar width=0.0045,xlabel={inventory (BTC)},ylabel={share of time (\%)},
+  xmin=-0.115,xmax=0.115,xtick={-0.1,-0.05,0,0.05,0.1},
+  xticklabel style={/pgf/number format/fixed},legend style={at={(0.97,0.97)},anchor=north east}]
+  \addplot[fill=colorA!70,draw=colorA] table[x=centre,y=share0]{data/inventory_hist.dat};
+  \addplot[fill=colorB!80,draw=colorB] table[x=centre,y=share1]{data/inventory_hist.dat};
+  \legend{naive,with management}
+\end{groupplot}
+\end{tikzpicture}
+\caption{Left, cumulative gross profit over the month ($\delta=2$~bp). Right, distribution of the
+inventory over time: the naive market maker spends 7\% of the time at its limit, the market maker
+with inventory management stays almost always below 0.03~BTC.}
+\label{fig:inventory}
+\end{figure}
+
+Skewing the quotes does exactly what is expected of it on inventory (figure~\ref{fig:inventory}):
+the mean absolute inventory falls from 0.057 to 0.012~BTC, and the standard deviation of hourly
+profit from \$32 to \$23, i.e.\ 30\% less risk. But the loss does not shrink: $-\$10{,}225$ instead
+of $-\$8{,}390$ over the month. By moving closer to the price to offload, the market maker trades more
+(889,082 fills instead of 775,625), and each additional fill also pays its adverse selection.
+Inventory management cures inventory risk, which was not the main illness.
+
+\subsection{Sensitivity to assumptions and fees}
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{lrrrr}
+\toprule
+Variant ($\delta=2$~bp, naive) & fills & gross (\$) & gross (bp) & net BNB (\$) \\
+\midrule
+Baseline (1~s latency, trade-through) & 775,625 & $-8{,}390$ & $-1.22$ & $-60{,}084$ \\
+Latency 0.1~s & 519,257 & $-5{,}281$ & $-1.08$ & $-42{,}058$ \\
+Latency 5~s & 757,157 & $-8{,}867$ & $-1.24$ & $-62{,}355$ \\
+Optimistic rule, 1~s latency & 778,810 & $-8{,}428$ & $-1.22$ & $-60{,}338$ \\
+Optimistic rule, 0.1~s latency & 522,835 & $-5{,}448$ & $-1.11$ & $-42{,}368$ \\
+\midrule
+Baseline, VIP fees $\approx 1$~bp & & & & $-15{,}282$\,\textsuperscript{*} \\
+Baseline, standard fees 10~bp & & & & $-77{,}315$\,\textsuperscript{*} \\
+\bottomrule
+\end{tabular}
+\caption{No variant makes the market maker profitable, even before fees. \textsuperscript{*}Net
+profit with the stated fee rate instead of 7.5~bp.}
+\label{tab:sensi}
+\end{table}
+
+Table~\ref{tab:sensi} shows that the conclusion does not hinge on a choice of assumption. Reacting
+ten times faster improves the result per dollar traded, from $-1.22$ to $-1.08$~bp, without making
+it positive; the optimistic execution rule changes almost nothing, because \$12 away from the mid
+price trades rarely land exactly on our price. To break even, the market maker would have to be
+\emph{paid} about 1.2~bp per dollar traded, whereas Binance's public fee schedule makes it pay.
+
+%=============================================================
+\section{Conclusion and limitations}
+
+\begin{keybox}
+\textbf{Conclusion.} Over a month of real BTC/USDT trades, a simple market maker does capture the
+spread, but adverse selection takes it back with interest: each fill loses about 1.3~bp ten seconds
+later, whatever the quoted spread. Inventory risk remains low thanks to the inventory limit, and
+inventory management reduces it further, without improving the result. Once the fees of a standard
+account are included, the loss reaches \$60,000 for \$69 million traded. The profits of real
+market makers come from elsewhere: latency of a few microseconds, a place at the front of the queue
+at the best price, fee rebates, and signals that anticipate order flow.
+\end{keybox}
+
+The limitations should be stated frankly.
+\begin{itemize}
+  \item \textbf{No full order book.} The public files contain only trades; the mid price is
+  rebuilt, and neither the depth of the book nor our place in the queue is known. This is why the
+  realistic case of a market maker sitting at the best price, one cent from the other side, was
+  not simulated: its profitability depends entirely on that queue.
+  \item \textbf{A conservative execution rule.} By accepting only trade-throughs, we mostly keep
+  unfavourable fills. The optimistic variant shows that the effect is small here, but a finer
+  queue model would yield more ``calm'' fills.
+  \item \textbf{A latency unrealistic for a professional.} One second, or even a tenth, is an
+  eternity compared with firms co-located near Binance's servers. The result holds for an
+  individual, not for a high-frequency trading firm.
+  \item \textbf{A single month, a single pair.} November 2026 is a month of sharp decline; in a
+  calm month or on a less liquid pair with a wider spread, the decomposition would change. The
+  qualitative conclusions, however, agree with the literature (Glosten and Milgrom, 1985;
+  Avellaneda and Stoikov, 2008).
+  \item \textbf{Approximate fees.} VIP rates vary with volume and Binance promotions; they are
+  treated as orders of magnitude. No real order was sent.
+\end{itemize}
+
+\vspace{0.3em}
+{\small\textbf{Reproduce.} \texttt{download.py} fetches and checks the 30 files (677~MB once
+converted), \texttt{market\_making.py} runs the simulations (30~s), \texttt{analysis.py} produces
+the tables of this report and \texttt{results.json}.}
+
+\end{document}

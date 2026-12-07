@@ -1,0 +1,9 @@
+raw_data/
+tables/run_*.npz
+__pycache__/
+media/
+video/media/
+video/music.wav
+report/*.aux
+report/*.log
+report/*.out
