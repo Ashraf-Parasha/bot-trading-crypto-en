@@ -5,11 +5,9 @@ Market finance · microstructure · high-frequency backtest · Python, NumPy, pa
 
 ![Decomposition of the market maker's profit in November 2026](figures/profit_decomposition.png)
 
-📄 [PDF report (7 pages)](crypto_trading_bot_report.pdf) · 🎬 [Explainer video (5 min 43)](video/market_making_video.mp4)
+📄 [PDF report (7 pages)](crypto_trading_bot_report.pdf) · 🎬 [Explainer video (5 min 43)](video/market_making_video.mp4) · 🇫🇷 [French version of this project](https://github.com/Ashraf-Parasha/bot-trading-crypto)
 
-French version of this project: [bot-trading-crypto](https://github.com/Ashraf-Parasha/bot-trading-crypto)
-
-## Problem statement
+## Research question
 
 A market maker continuously displays a bid and an ask, and captures the spread between the two. On paper,
 this is an almost mechanical income. **How much does the captured spread really earn, and how much do
